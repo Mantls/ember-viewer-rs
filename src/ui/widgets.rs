@@ -275,18 +275,11 @@ fn numeric_editor(
     if writable && (p.factor.is_some_and(|f| f != 1 && f != 0) || p.format.is_some()) {
         ui.label(RichText::new(p.display_value()).monospace());
     }
-    range_menu(ui, ctx, path, p, cur, is_int);
+    range_menu(ui, ctx, path, p, is_int);
 }
 
 /// ⚙ menu to set a custom slider min / max / step for a parameter.
-fn range_menu(
-    ui: &mut egui::Ui,
-    ctx: &mut Ctx,
-    path: &[u32],
-    p: &ParameterContents,
-    cur: f64,
-    is_int: bool,
-) {
+fn range_menu(ui: &mut egui::Ui, ctx: &mut Ctx, path: &[u32], p: &ParameterContents, is_int: bool) {
     let mut o: RangeOverride = ctx.st.ranges.get(path).copied().unwrap_or_default();
     let before = o;
     let icon = if o.is_active() {
@@ -297,93 +290,103 @@ fn range_menu(
     let provider_min = p.minimum.as_ref().and_then(Value::as_f64);
     let provider_max = p.maximum.as_ref().and_then(Value::as_f64);
     let provider_step = p.step.map(f64::from);
-    let speed = if is_int { 1.0 } else { 0.1 };
-    ui.menu_button(icon, |ui| {
-        ui.strong("Slider range");
-        ui.label(
-            RichText::new("Raw value units; only affects this viewer.")
-                .weak()
-                .small(),
-        );
-        let fmt = |v: Option<f64>| v.map_or("–".to_string(), |x| x.to_string());
-        egui::Grid::new(("range-grid", path.to_vec()))
-            .num_columns(3)
-            .show(ui, |ui| {
-                let row = |ui: &mut egui::Ui,
-                           name: &str,
-                           field: &mut Option<f64>,
-                           provider: Option<f64>,
-                           init: f64| {
-                    let mut on = field.is_some();
-                    if ui.checkbox(&mut on, name).changed() {
-                        *field = on.then_some(provider.unwrap_or(init));
-                    }
-                    if let Some(v) = field {
-                        ui.add(
-                            egui::DragValue::new(v)
-                                .speed(speed)
-                                .max_decimals(if is_int { 0 } else { 6 }),
-                        );
-                    } else {
-                        ui.label(RichText::new(fmt(provider)).weak());
-                    }
-                    ui.label(
-                        RichText::new(format!("provider: {}", fmt(provider)))
-                            .weak()
-                            .small(),
-                    );
-                    ui.end_row();
-                };
-                row(ui, "Min", &mut o.min, provider_min, cur.min(0.0));
-                row(
-                    ui,
-                    "Max",
-                    &mut o.max,
-                    provider_max,
-                    cur.max(if is_int { 100.0 } else { 1.0 }),
-                );
-                row(
-                    ui,
-                    "Step",
-                    &mut o.step,
-                    provider_step,
-                    if is_int { 1.0 } else { 0.1 },
-                );
-            });
-        if let Some(st) = o.step.as_mut() {
-            *st = if is_int {
-                st.round().max(1.0)
-            } else {
-                st.max(1e-9)
-            };
-        }
-        if let (Some(a), Some(b)) = (o.min, o.max)
-            && a >= b
-        {
-            ui.colored_label(
-                Color32::from_rgb(230, 120, 60),
-                "Min must be below max (slider disabled).",
+    // Close only on clicks outside, so the text fields can be clicked and edited.
+    egui::containers::menu::MenuButton::new(icon)
+        .config(
+            egui::containers::menu::MenuConfig::new()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+        )
+        .ui(ui, |ui| {
+            ui.strong("Slider range");
+            ui.label(
+                RichText::new("Raw value units; only affects this viewer.")
+                    .weak()
+                    .small(),
             );
-        }
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(o.is_active(), egui::Button::new("Reset to provider"))
-                .clicked()
+            ui.label(
+                RichText::new("Leave a field empty to use the provider's value.")
+                    .weak()
+                    .small(),
+            );
+            egui::Grid::new(("range-grid", path.to_vec()))
+                .num_columns(2)
+                .show(ui, |ui| {
+                    let row = |ui: &mut egui::Ui,
+                               name: &str,
+                               field: &mut Option<f64>,
+                               provider: Option<f64>,
+                               is_step: bool| {
+                        ui.label(name);
+                        let id = egui::Id::unique(("range-text", path.to_vec(), name.to_string()));
+                        let focused = ui.memory(|m| m.has_focus(id));
+                        let mut text = ui
+                            .data_mut(|d| d.get_temp::<String>(id))
+                            .filter(|_| focused)
+                            .unwrap_or_else(|| field.map(|v| v.to_string()).unwrap_or_default());
+                        let hint =
+                            provider.map_or("not set".to_string(), |v| format!("provider: {v}"));
+                        let r = ui.add(
+                            egui::TextEdit::singleline(&mut text)
+                                .id(id)
+                                .hint_text(hint)
+                                .desired_width(140.0),
+                        );
+                        let t = text.trim();
+                        let parsed: Option<Option<f64>> = if t.is_empty() {
+                            Some(None)
+                        } else {
+                            t.parse::<f64>()
+                                .ok()
+                                .filter(|v| v.is_finite())
+                                .filter(|v| !is_step || *v > 0.0)
+                                .filter(|v| !(is_int && is_step) || v.fract() == 0.0)
+                                .map(Some)
+                        };
+                        match parsed {
+                            Some(v) => *field = v,
+                            None => {
+                                ui.painter().rect_stroke(
+                                    r.rect,
+                                    2.0,
+                                    (1.0, Color32::RED),
+                                    egui::StrokeKind::Outside,
+                                );
+                            }
+                        }
+                        ui.data_mut(|d| d.insert_temp(id, text));
+                        ui.end_row();
+                    };
+                    row(ui, "Min", &mut o.min, provider_min, false);
+                    row(ui, "Max", &mut o.max, provider_max, false);
+                    row(ui, "Step", &mut o.step, provider_step, true);
+                });
+            if let (Some(a), Some(b)) = (o.min, o.max)
+                && a >= b
             {
-                o = RangeOverride::default();
-                ui.close();
+                ui.colored_label(
+                    Color32::from_rgb(230, 120, 60),
+                    "Min must be below max (slider disabled).",
+                );
             }
-            if ui.button("Close").clicked() {
-                ui.close();
-            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(o.is_active(), egui::Button::new("Reset to provider"))
+                    .clicked()
+                {
+                    o = RangeOverride::default();
+                    ui.close();
+                }
+                if ui.button("Close").clicked() {
+                    ui.close();
+                }
+            });
+        })
+        .0
+        .on_hover_text(if o.is_active() {
+            "Custom slider range (active)"
+        } else {
+            "Set custom slider range"
         });
-    })
-    .response
-    .on_hover_text(if o.is_active() {
-        "Custom slider range (active)"
-    } else {
-        "Set custom slider range"
-    });
     if o != before {
         if o.is_active() {
             ctx.st.ranges.insert(path.to_vec(), o);

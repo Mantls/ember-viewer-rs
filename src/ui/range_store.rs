@@ -17,18 +17,7 @@ pub struct RangeStore {
 }
 
 fn config_file() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            if cfg!(windows) {
-                std::env::var_os("APPDATA").map(PathBuf::from)
-            } else {
-                None
-            }
-        })
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("ember-viewer").join("slider-ranges.tsv"))
+    super::config::config_dir().map(|d| d.join("slider-ranges.tsv"))
 }
 
 fn fmt(v: Option<f64>) -> String {
@@ -121,13 +110,7 @@ impl RangeStore {
                 );
             }
         }
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        // Write atomically.
-        let tmp = file.with_extension("tsv.tmp");
-        std::fs::write(&tmp, out)?;
-        std::fs::rename(&tmp, file)
+        super::config::write_atomic(file, &out)
     }
 }
 

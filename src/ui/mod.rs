@@ -1,5 +1,6 @@
 //! egui front end.
 
+mod config;
 mod details;
 mod matrix;
 mod range_store;
@@ -97,21 +98,28 @@ pub struct EmberApp {
     range_store: range_store::RangeStore,
     /// `host:port` of the current session, the key for saved ranges.
     provider: Option<String>,
+    /// Last / recent connections, reopened on start.
+    connections: config::ConnectionStore,
+    /// Session whose successful connection was already added to the recent list.
+    recorded_session: u64,
 }
 
 impl EmberApp {
-    pub fn new(
-        shared: Arc<Mutex<Shared>>,
-        client: Client,
-        host: String,
-        port: u16,
-        autoconnect: bool,
-    ) -> Self {
-        if autoconnect {
-            client.send(Request::Connect {
-                host: host.clone(),
-                port,
-            });
+    /// `cli`: provider given on the command line. Without one, the connection that was
+    /// open when the app last closed is reopened.
+    pub fn new(shared: Arc<Mutex<Shared>>, client: Client, cli: Option<(String, u16)>) -> Self {
+        let mut connections = config::ConnectionStore::load();
+        let reopen = cli
+            .clone()
+            .or_else(|| connections.last.clone().filter(|_| connections.open));
+        let (host, port) = reopen
+            .clone()
+            .or_else(|| connections.last.clone())
+            .unwrap_or_else(|| ("127.0.0.1".to_string(), 9000));
+        if let Some((h, p)) = reopen {
+            connections.opened(&h, p);
+            let _ = connections.save();
+            client.send(Request::Connect { host: h, port: p });
         }
         EmberApp {
             shared,
@@ -126,6 +134,8 @@ impl EmberApp {
             pending_open: None,
             range_store: range_store::RangeStore::load(),
             provider: None,
+            connections,
+            recorded_session: 0,
         }
     }
 
@@ -168,6 +178,31 @@ impl eframe::App for EmberApp {
             ui.horizontal(|ui| {
                 ui.label("Host");
                 let h = ui.add(egui::TextEdit::singleline(&mut self.host).desired_width(160.0));
+                ui.add_enabled_ui(!self.connections.recent.is_empty(), |ui| {
+                    ui.menu_button("⏷", |ui| {
+                        ui.label(RichText::new("Recent connections").weak());
+                        let mut clear = false;
+                        for (rh, rp) in &self.connections.recent {
+                            if ui.button(format!("{rh}:{rp}")).clicked() {
+                                self.host = rh.clone();
+                                self.port = rp.to_string();
+                                connect = Some((rh.clone(), *rp));
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Clear list").clicked() {
+                            clear = true;
+                            ui.close();
+                        }
+                        if clear {
+                            self.connections.recent.clear();
+                            let _ = self.connections.save();
+                        }
+                    })
+                    .response
+                    .on_hover_text("Recent connections");
+                });
                 ui.label("Port");
                 let p = ui.add(egui::TextEdit::singleline(&mut self.port).desired_width(60.0));
                 let enter = (h.lost_focus() || p.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -315,6 +350,40 @@ impl eframe::App for EmberApp {
                 });
             }
         });
+
+        // Persist connection state: reopened on the next start unless disconnected.
+        let mut conn_changed = false;
+        if let Some((h, p)) = &connect {
+            self.connections.opened(h, *p);
+            conn_changed = true;
+        }
+        if disconnect {
+            self.connections.closed();
+            conn_changed = true;
+        }
+        if let ConnState::Connected(t) = &s.state
+            && self.recorded_session != s.session
+        {
+            self.recorded_session = s.session;
+            if let Some((h, p)) = t
+                .rsplit_once(':')
+                .and_then(|(h, p)| Some((h, p.parse().ok()?)))
+            {
+                self.connections.add_recent(h, p);
+                conn_changed = true;
+            }
+        }
+        if conn_changed && let Err(e) = self.connections.save() {
+            let file = self
+                .connections
+                .file()
+                .map(|f| f.display().to_string())
+                .unwrap_or_default();
+            s.log(
+                LogLevel::Error,
+                format!("saving connections to {file} failed: {e}"),
+            );
+        }
 
         // Persist slider range changes.
         if let Some(p) = &self.provider

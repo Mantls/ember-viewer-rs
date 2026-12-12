@@ -2,6 +2,7 @@
 //! control matrices including their inline / base-path parameters.
 //!
 //! Usage: `ember-viewer [host[:port] [path]]`  (default port 9000; `path` e.g. `1.3` is opened on connect)
+//! Without arguments, the connection that was open when the app last closed is reopened.
 
 use std::sync::{Arc, Mutex};
 
@@ -11,14 +12,11 @@ use ember_viewer::model::{Shared, parse_path};
 use ember_viewer::ui::EmberApp;
 
 fn main() -> eframe::Result {
-    let arg = std::env::args().nth(1);
-    let (host, port, autoconnect) = match arg.as_deref() {
-        Some(a) => match a.rsplit_once(':') {
-            Some((h, p)) => (h.to_string(), p.parse().unwrap_or(9000), true),
-            None => (a.to_string(), 9000, true),
-        },
-        None => ("127.0.0.1".to_string(), 9000, false),
-    };
+    // `host[:port]` on the command line; otherwise the last open connection is reopened.
+    let cli = std::env::args().nth(1).map(|a| match a.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse().unwrap_or(9000)),
+        None => (a, 9000),
+    });
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -46,7 +44,7 @@ fn main() -> eframe::Result {
                 Arc::new(move || ctx.request_repaint()),
             );
             // Keep the runtime alive for the lifetime of the app.
-            let mut app = EmberApp::new(shared, client, host, port, autoconnect);
+            let mut app = EmberApp::new(shared, client, cli);
             if let Some(p) = std::env::args().nth(2).and_then(|p| parse_path(&p)) {
                 app = app.open_on_connect(p);
             }
