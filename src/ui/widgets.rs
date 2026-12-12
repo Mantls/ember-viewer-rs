@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, Color32, RichText, collapsing_header::CollapsingState};
 
-use super::{Ctx, kind_icon};
+use super::{Ctx, RangeOverride, kind_icon};
 use crate::client::Request;
 use crate::ember::glow::{ParameterContents, ParameterType, Value};
 use crate::model::{ElementKind, path_to_string};
@@ -122,60 +122,16 @@ pub fn param_editor(ui: &mut egui::Ui, ctx: &mut Ctx, path: &[u32], compact: boo
                     });
             });
         }
-        ParameterType::Integer => {
-            let min = p.minimum.as_ref().and_then(Value::as_i64);
-            let max = p.maximum.as_ref().and_then(Value::as_i64);
-            let mut v = p.value.as_ref().and_then(Value::as_i64).unwrap_or(0);
-            if !writable {
-                read_only_numeric(
-                    ui,
-                    &p,
-                    v as f64,
-                    min.map(|x| x as f64),
-                    max.map(|x| x as f64),
-                    width,
-                );
-            } else {
-                let r = match (min, max) {
-                    (Some(a), Some(b)) if a < b => {
-                        ui.spacing_mut().slider_width = width;
-                        let mut s = egui::Slider::new(&mut v, a..=b);
-                        if let Some(step) = p.step.filter(|s| *s > 0) {
-                            s = s.step_by(step as f64);
-                        }
-                        ui.add(s)
-                    }
-                    _ => ui.add(egui::DragValue::new(&mut v).speed(p.step.unwrap_or(1).max(1))),
-                };
-                if r.changed() {
-                    ctx.set_value(path, Value::Integer(v));
-                }
-                if p.factor.is_some_and(|f| f != 1 && f != 0) || p.format.is_some() {
-                    ui.label(RichText::new(p.display_value()).monospace());
-                }
-            }
-        }
-        ParameterType::Real => {
-            let min = p.minimum.as_ref().and_then(Value::as_f64);
-            let max = p.maximum.as_ref().and_then(Value::as_f64);
-            let mut v = p.value.as_ref().and_then(Value::as_f64).unwrap_or(0.0);
-            if !writable {
-                read_only_numeric(ui, &p, v, min, max, width);
-            } else {
-                let r = match (min, max) {
-                    (Some(a), Some(b)) if a < b && a.is_finite() && b.is_finite() => {
-                        ui.spacing_mut().slider_width = width;
-                        ui.add(egui::Slider::new(&mut v, a..=b))
-                    }
-                    _ => ui.add(egui::DragValue::new(&mut v).speed(0.1)),
-                };
-                if r.changed() {
-                    ctx.set_value(path, Value::Real(v));
-                }
-                if p.format.is_some() {
-                    ui.label(RichText::new(p.display_value()).monospace());
-                }
-            }
+        ParameterType::Integer | ParameterType::Real => {
+            numeric_editor(
+                ui,
+                ctx,
+                path,
+                &p,
+                ty == ParameterType::Integer,
+                writable,
+                width,
+            );
         }
         ParameterType::String => {
             let current = match &p.value {
@@ -239,6 +195,204 @@ pub fn param_editor(ui: &mut egui::Ui, ctx: &mut Ctx, path: &[u32], compact: boo
     }
 }
 
+/// Slider range in effect: user override, else provider minimum/maximum/step.
+fn effective_range(
+    ctx: &Ctx,
+    path: &[u32],
+    p: &ParameterContents,
+) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let o = ctx.st.ranges.get(path).copied().unwrap_or_default();
+    let min = o
+        .min
+        .or(p.minimum.as_ref().and_then(Value::as_f64))
+        .filter(|x| x.is_finite());
+    let max = o
+        .max
+        .or(p.maximum.as_ref().and_then(Value::as_f64))
+        .filter(|x| x.is_finite());
+    let step = o.step.or(p.step.map(f64::from)).filter(|s| *s > 0.0);
+    (min, max, step)
+}
+
+fn numeric_editor(
+    ui: &mut egui::Ui,
+    ctx: &mut Ctx,
+    path: &[u32],
+    p: &ParameterContents,
+    is_int: bool,
+    writable: bool,
+    width: f32,
+) {
+    let (min, max, step) = effective_range(ctx, path, p);
+    let cur = p.value.as_ref().and_then(Value::as_f64).unwrap_or(0.0);
+    if !writable {
+        read_only_numeric(ui, p, cur, min, max, width);
+    } else if is_int {
+        let mut v = p.value.as_ref().and_then(Value::as_i64).unwrap_or(0);
+        let step = step.map(|s| s.round().max(1.0));
+        let r = match (min, max) {
+            (Some(a), Some(b)) if a < b => {
+                ui.spacing_mut().slider_width = width;
+                let mut s = egui::Slider::new(&mut v, a.ceil() as i64..=b.floor() as i64);
+                if let Some(st) = step {
+                    s = s.step_by(st);
+                }
+                ui.add(s)
+            }
+            _ => ui.add(
+                egui::DragValue::new(&mut v)
+                    .speed(step.unwrap_or(1.0))
+                    .range(
+                        min.map_or(i64::MIN, |m| m.ceil() as i64)
+                            ..=max.map_or(i64::MAX, |m| m.floor() as i64),
+                    ),
+            ),
+        };
+        if r.changed() {
+            ctx.set_value(path, Value::Integer(v));
+        }
+    } else {
+        let mut v = cur;
+        let r = match (min, max) {
+            (Some(a), Some(b)) if a < b => {
+                ui.spacing_mut().slider_width = width;
+                let mut s = egui::Slider::new(&mut v, a..=b);
+                if let Some(st) = step {
+                    s = s.step_by(st);
+                }
+                ui.add(s)
+            }
+            _ => ui.add(
+                egui::DragValue::new(&mut v)
+                    .speed(step.unwrap_or(0.1))
+                    .range(min.unwrap_or(f64::NEG_INFINITY)..=max.unwrap_or(f64::INFINITY)),
+            ),
+        };
+        if r.changed() {
+            ctx.set_value(path, Value::Real(v));
+        }
+    }
+    if writable && (p.factor.is_some_and(|f| f != 1 && f != 0) || p.format.is_some()) {
+        ui.label(RichText::new(p.display_value()).monospace());
+    }
+    range_menu(ui, ctx, path, p, cur, is_int);
+}
+
+/// ⚙ menu to set a custom slider min / max / step for a parameter.
+fn range_menu(
+    ui: &mut egui::Ui,
+    ctx: &mut Ctx,
+    path: &[u32],
+    p: &ParameterContents,
+    cur: f64,
+    is_int: bool,
+) {
+    let mut o: RangeOverride = ctx.st.ranges.get(path).copied().unwrap_or_default();
+    let before = o;
+    let icon = if o.is_active() {
+        RichText::new("⚙").color(ui.visuals().selection.bg_fill)
+    } else {
+        RichText::new("⚙").weak()
+    };
+    let provider_min = p.minimum.as_ref().and_then(Value::as_f64);
+    let provider_max = p.maximum.as_ref().and_then(Value::as_f64);
+    let provider_step = p.step.map(f64::from);
+    let speed = if is_int { 1.0 } else { 0.1 };
+    ui.menu_button(icon, |ui| {
+        ui.strong("Slider range");
+        ui.label(
+            RichText::new("Raw value units; only affects this viewer.")
+                .weak()
+                .small(),
+        );
+        let fmt = |v: Option<f64>| v.map_or("–".to_string(), |x| x.to_string());
+        egui::Grid::new(("range-grid", path.to_vec()))
+            .num_columns(3)
+            .show(ui, |ui| {
+                let row = |ui: &mut egui::Ui,
+                           name: &str,
+                           field: &mut Option<f64>,
+                           provider: Option<f64>,
+                           init: f64| {
+                    let mut on = field.is_some();
+                    if ui.checkbox(&mut on, name).changed() {
+                        *field = on.then_some(provider.unwrap_or(init));
+                    }
+                    if let Some(v) = field {
+                        ui.add(
+                            egui::DragValue::new(v)
+                                .speed(speed)
+                                .max_decimals(if is_int { 0 } else { 6 }),
+                        );
+                    } else {
+                        ui.label(RichText::new(fmt(provider)).weak());
+                    }
+                    ui.label(
+                        RichText::new(format!("provider: {}", fmt(provider)))
+                            .weak()
+                            .small(),
+                    );
+                    ui.end_row();
+                };
+                row(ui, "Min", &mut o.min, provider_min, cur.min(0.0));
+                row(
+                    ui,
+                    "Max",
+                    &mut o.max,
+                    provider_max,
+                    cur.max(if is_int { 100.0 } else { 1.0 }),
+                );
+                row(
+                    ui,
+                    "Step",
+                    &mut o.step,
+                    provider_step,
+                    if is_int { 1.0 } else { 0.1 },
+                );
+            });
+        if let Some(st) = o.step.as_mut() {
+            *st = if is_int {
+                st.round().max(1.0)
+            } else {
+                st.max(1e-9)
+            };
+        }
+        if let (Some(a), Some(b)) = (o.min, o.max)
+            && a >= b
+        {
+            ui.colored_label(
+                Color32::from_rgb(230, 120, 60),
+                "Min must be below max (slider disabled).",
+            );
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(o.is_active(), egui::Button::new("Reset to provider"))
+                .clicked()
+            {
+                o = RangeOverride::default();
+                ui.close();
+            }
+            if ui.button("Close").clicked() {
+                ui.close();
+            }
+        });
+    })
+    .response
+    .on_hover_text(if o.is_active() {
+        "Custom slider range (active)"
+    } else {
+        "Set custom slider range"
+    });
+    if o != before {
+        if o.is_active() {
+            ctx.st.ranges.insert(path.to_vec(), o);
+        } else {
+            ctx.st.ranges.remove(path);
+        }
+    }
+}
+
 fn read_only_numeric(
     ui: &mut egui::Ui,
     p: &ParameterContents,
@@ -266,9 +420,8 @@ fn read_only_numeric(
 pub fn children_table(ui: &mut egui::Ui, ctx: &mut Ctx, path: &[u32], depth: usize) {
     ctx.request_dir(path);
     let children = ctx.tree.children_of(path);
-    let (req, rec) = ctx.tree.dir_state(path);
     if children.is_empty() {
-        if req && !rec {
+        if ctx.tree.is_loading(path) {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(RichText::new("loading…").weak());

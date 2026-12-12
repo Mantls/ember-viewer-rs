@@ -110,6 +110,8 @@ pub struct TreeElement {
     pub dir_requested: bool,
     /// A response to the getDirectory request arrived.
     pub dir_received: bool,
+    /// When the getDirectory was sent (for the loading timeout).
+    pub dir_requested_at: Option<Instant>,
     pub subscribed: bool,
     pub last_update: Option<Instant>,
 }
@@ -127,6 +129,7 @@ impl TreeElement {
             children: BTreeSet::new(),
             dir_requested: false,
             dir_received: false,
+            dir_requested_at: None,
             subscribed: false,
             last_update: None,
         }
@@ -228,6 +231,9 @@ pub struct Tree {
     pub root_children: BTreeSet<u32>,
     pub root_requested: bool,
     pub root_received: bool,
+    pub root_requested_at: Option<Instant>,
+    /// Notices for the log (e.g. automatic subtree invalidation); drained by the client.
+    pub notices: Vec<String>,
     pub invocations: BTreeMap<i32, PendingInvocation>,
     pub next_invocation_id: i32,
 }
@@ -236,6 +242,7 @@ impl Tree {
     pub fn clear(&mut self) {
         *self = Tree {
             next_invocation_id: self.next_invocation_id,
+            notices: std::mem::take(&mut self.notices),
             ..Default::default()
         };
     }
@@ -286,11 +293,74 @@ impl Tree {
 
     /// Mark a getDirectory as requested. Returns true if it was not requested before.
     pub fn mark_dir_requested(&mut self, path: &[u32]) -> bool {
+        let now = Some(Instant::now());
         if path.is_empty() {
-            return !std::mem::replace(&mut self.root_requested, true);
+            let first = !std::mem::replace(&mut self.root_requested, true);
+            if first || self.root_received {
+                self.root_requested_at = now;
+            }
+            return first;
         }
         let e = self.ensure(path);
-        !std::mem::replace(&mut e.dir_requested, true)
+        let first = !std::mem::replace(&mut e.dir_requested, true);
+        if first {
+            e.dir_requested_at = now;
+        }
+        first
+    }
+
+    /// Mark the directory of `path` as answered.
+    fn mark_dir_received(&mut self, path: &[u32]) {
+        if path.is_empty() {
+            if self.root_requested {
+                self.root_received = true;
+            }
+        } else if let Some(e) = self.elements.get_mut(path)
+            && e.dir_requested
+        {
+            e.dir_received = true;
+        }
+    }
+
+    /// True while a getDirectory for `path` is outstanding and nothing has arrived yet.
+    /// Gives up after [`DIR_TIMEOUT`]: some providers send no answer at all for empty nodes.
+    pub fn is_loading(&self, path: &[u32]) -> bool {
+        let (req, rec, at) = if path.is_empty() {
+            (
+                self.root_requested,
+                self.root_received,
+                self.root_requested_at,
+            )
+        } else {
+            match self.elements.get(path) {
+                Some(e) => (e.dir_requested, e.dir_received, e.dir_requested_at),
+                None => return false,
+            }
+        };
+        req && !rec && at.is_none_or(|t| t.elapsed() < DIR_TIMEOUT)
+    }
+
+    /// Drop everything cached below `path` (and the element's own directory state),
+    /// so it is fetched again. An empty path clears the whole tree.
+    pub fn clear_subtree(&mut self, path: &[u32]) {
+        if path.is_empty() {
+            self.clear();
+            return;
+        }
+        let n = path.len();
+        self.elements
+            .retain(|p, _| !(p.len() > n && p.starts_with(path)));
+        if let Some(e) = self.elements.get_mut(path) {
+            e.children.clear();
+            e.dir_requested = false;
+            e.dir_received = false;
+            e.dir_requested_at = None;
+            e.subscribed = false;
+            // Signal lists and tallies are re-sent with the directory.
+            e.matrix.targets = None;
+            e.matrix.sources = None;
+            e.matrix.connections.clear();
+        }
     }
 
     pub fn dir_state(&self, path: &[u32]) -> (bool, bool) {
@@ -322,14 +392,6 @@ impl Tree {
     pub fn apply_root(&mut self, root: &Root) {
         match root {
             Root::Elements(els) => {
-                // Any element answer at root level satisfies the root getDirectory.
-                if self.root_requested
-                    && els
-                        .iter()
-                        .any(|e| matches!(elem_addr(e), Some(Addr::Number(_))))
-                {
-                    self.root_received = true;
-                }
                 for e in els {
                     self.apply_element(&[], e);
                 }
@@ -358,6 +420,25 @@ impl Tree {
             return;
         }
         let now = Instant::now();
+
+        // Structural change of a known element (type, schema, online state, matrix
+        // dimensions …): everything cached below it is stale.
+        if let Some(old) = self.elements.get(&path)
+            && let Some(reason) = schema_change(old, el)
+        {
+            let name = self.identifier_path(&path);
+            self.notices.push(format!(
+                "{name} [{}]: {reason}, reloading subtree",
+                path_to_string(&path)
+            ));
+            self.clear_subtree(&path);
+        }
+
+        // An element arriving answers its own getDirectory and its parent's: providers
+        // commonly reply with only the (qualified) children, not the node itself.
+        if let Some((_, parent)) = path.split_last() {
+            self.mark_dir_received(parent);
+        }
         let e = self.ensure(&path);
         e.last_update = Some(now);
         if e.dir_requested {
@@ -481,6 +562,100 @@ impl Tree {
             None => None,
         }
     }
+}
+
+/// How long to show "loading" for a getDirectory that gets no answer.
+pub const DIR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+fn elem_kind(e: &Element) -> Option<ElementKind> {
+    Some(match e {
+        Element::Node { .. } => ElementKind::Node,
+        Element::Parameter { .. } => ElementKind::Parameter,
+        Element::Matrix { .. } => ElementKind::Matrix,
+        Element::Function { .. } => ElementKind::Function,
+        Element::Template { .. } => ElementKind::Template,
+        Element::Command(_) => return None,
+    })
+}
+
+/// Field changed from one known value to a different one.
+fn changed<T: PartialEq>(old: &Option<T>, new: &Option<T>) -> bool {
+    old.is_some() && new.is_some() && old != new
+}
+
+/// Detect a change of an already known element that invalidates its cached subtree.
+fn schema_change(old: &TreeElement, el: &Element) -> Option<String> {
+    if old.kind == ElementKind::Unknown {
+        return None;
+    }
+    let kind = elem_kind(el)?;
+    if kind != old.kind {
+        return Some(format!("type changed {:?} → {kind:?}", old.kind));
+    }
+    match el {
+        Element::Node {
+            contents: Some(c), ..
+        } => {
+            let o = &old.node;
+            if changed(&o.is_online, &c.is_online) {
+                return Some(format!(
+                    "went {}",
+                    if c.is_online == Some(true) {
+                        "online"
+                    } else {
+                        "offline"
+                    }
+                ));
+            }
+            if changed(&o.schema_identifiers, &c.schema_identifiers) {
+                return Some("schema identifiers changed".into());
+            }
+            if changed(&o.template_reference, &c.template_reference) {
+                return Some("template reference changed".into());
+            }
+        }
+        Element::Parameter {
+            contents: Some(c), ..
+        } if !old.children.is_empty() => {
+            if changed(&old.param.schema_identifiers, &c.schema_identifiers)
+                || changed(&old.param.template_reference, &c.template_reference)
+            {
+                return Some("schema changed".into());
+            }
+        }
+        Element::Matrix {
+            contents: Some(c), ..
+        } => {
+            let o = &old.matrix.contents;
+            let what = [
+                (changed(&o.matrix_type, &c.matrix_type), "matrix type"),
+                (
+                    changed(&o.addressing_mode, &c.addressing_mode),
+                    "addressing mode",
+                ),
+                (changed(&o.target_count, &c.target_count), "target count"),
+                (changed(&o.source_count, &c.source_count), "source count"),
+                (
+                    changed(&o.parameters_location, &c.parameters_location),
+                    "parameters location",
+                ),
+                (changed(&o.labels, &c.labels), "labels"),
+                (
+                    changed(&o.schema_identifiers, &c.schema_identifiers),
+                    "schema identifiers",
+                ),
+                (
+                    changed(&o.template_reference, &c.template_reference),
+                    "template reference",
+                ),
+            ];
+            if let Some((_, w)) = what.iter().find(|(c, _)| *c) {
+                return Some(format!("{w} changed"));
+            }
+        }
+        _ => {}
+    }
+    None
 }
 
 fn elem_addr(e: &Element) -> Option<&Addr> {
@@ -768,6 +943,97 @@ mod tests {
             t.get(&[1, 2, 3]).unwrap().param.value,
             Some(Value::Integer(5))
         );
+    }
+
+    fn node(addr: Addr, online: Option<bool>, children: Option<Vec<Element>>) -> Element {
+        Element::Node {
+            addr,
+            contents: Some(NodeContents {
+                identifier: Some("n".into()),
+                is_online: online,
+                ..Default::default()
+            }),
+            children,
+        }
+    }
+
+    fn qparam(path: Path) -> Element {
+        Element::Parameter {
+            addr: Addr::Path(path),
+            contents: Some(ParameterContents {
+                value: Some(Value::Integer(1)),
+                ..Default::default()
+            }),
+            children: None,
+        }
+    }
+
+    #[test]
+    fn qualified_children_answer_parent_directory() {
+        let mut t = Tree::default();
+        t.apply_root(&Root::Elements(vec![node(Addr::Number(1), None, None)]));
+        t.mark_dir_requested(&[1]);
+        assert!(t.is_loading(&[1]));
+        // Provider answers with qualified children only.
+        t.apply_root(&Root::Elements(vec![
+            qparam(vec![1, 1]),
+            qparam(vec![1, 2]),
+        ]));
+        assert!(!t.is_loading(&[1]));
+        assert_eq!(t.children_of(&[1]).len(), 2);
+    }
+
+    #[test]
+    fn clear_subtree_drops_descendants() {
+        let mut t = Tree::default();
+        t.apply_root(&Root::Elements(vec![
+            qparam(vec![1, 2, 3]),
+            qparam(vec![1, 5]),
+            qparam(vec![2, 1]),
+        ]));
+        t.mark_dir_requested(&[1]);
+        t.clear_subtree(&[1]);
+        assert!(t.get(&[1]).is_some());
+        assert!(
+            t.get(&[1, 2]).is_none() && t.get(&[1, 2, 3]).is_none() && t.get(&[1, 5]).is_none()
+        );
+        assert!(t.children_of(&[1]).is_empty());
+        assert_eq!(t.dir_state(&[1]), (false, false));
+        assert!(t.get(&[2, 1]).is_some());
+    }
+
+    #[test]
+    fn schema_change_invalidates_subtree() {
+        let mut t = Tree::default();
+        t.apply_root(&Root::Elements(vec![node(
+            Addr::Number(1),
+            Some(true),
+            Some(vec![
+                node(Addr::Number(1), None, None),
+                node(Addr::Number(2), None, None),
+            ]),
+        )]));
+        assert_eq!(t.children_of(&[1]).len(), 2);
+        // Node goes offline → subtree dropped, directory must be fetched again.
+        t.apply_root(&Root::Elements(vec![node(
+            Addr::Number(1),
+            Some(false),
+            None,
+        )]));
+        assert!(t.children_of(&[1]).is_empty());
+        assert_eq!(t.dir_state(&[1]), (false, false));
+        assert_eq!(t.notices.len(), 1);
+        // Plain value updates are not structural.
+        t.apply_root(&Root::Elements(vec![qparam(vec![1, 7])]));
+        t.apply_root(&Root::Elements(vec![qparam(vec![1, 7])]));
+        assert_eq!(t.notices.len(), 1);
+        // Type change of a known element.
+        t.apply_root(&Root::Elements(vec![node(
+            Addr::Path(vec![1, 7]),
+            None,
+            None,
+        )]));
+        assert_eq!(t.notices.len(), 2);
     }
 
     #[test]

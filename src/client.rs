@@ -33,6 +33,11 @@ pub enum Request {
         sources: Vec<u32>,
         operation: ConnectionOperation,
     },
+    /// Several connection changes on one matrix, sent as a single Glow message.
+    MatrixConnectMany {
+        path: Path,
+        connections: Vec<Connection>,
+    },
     Invoke {
         path: Path,
         invocation_id: i32,
@@ -181,6 +186,9 @@ async fn session(
                                             s.log(LogLevel::Rx, format!("{summary} ({} bytes)", payload.len()));
                                         }
                                         s.tree.apply_root(root);
+                                        for n in std::mem::take(&mut s.tree.notices) {
+                                            s.log(LogLevel::Info, n);
+                                        }
                                     }
                                     changed = true;
                                 }
@@ -279,15 +287,37 @@ fn build_request(s: &Shared, req: &Request) -> (Root, String) {
         } => (
             path.clone(),
             ElementKind::Matrix,
-            LeafBody::Connection(Connection {
+            LeafBody::Connections(vec![Connection {
                 target: *target,
                 sources: Some(sources.clone()),
                 operation: Some(*operation),
                 disposition: None,
-            }),
+            }]),
             format!(
                 "matrix {} {operation:?} target {target} ← sources {sources:?}",
                 name(path)
+            ),
+        ),
+        Request::MatrixConnectMany { path, connections } => (
+            path.clone(),
+            ElementKind::Matrix,
+            LeafBody::Connections(connections.clone()),
+            format!(
+                "matrix {} bulk: {} connection change(s) [{}]",
+                name(path),
+                connections.len(),
+                connections
+                    .iter()
+                    .take(6)
+                    .map(|c| format!(
+                        "{:?} {}←{:?}",
+                        c.operation.unwrap_or(ConnectionOperation::Absolute),
+                        c.target,
+                        c.sources.clone().unwrap_or_default()
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+                    + if connections.len() > 6 { ", …" } else { "" }
             ),
         ),
         Request::Invoke {
@@ -336,7 +366,7 @@ fn build_request(s: &Shared, req: &Request) -> (Root, String) {
 enum LeafBody {
     Children(Vec<Element>),
     Value(Value),
-    Connection(Connection),
+    Connections(Vec<Connection>),
 }
 
 fn make_element(addr: Addr, kind: ElementKind, body: LeafBody) -> Element {
@@ -349,13 +379,13 @@ fn make_element(addr: Addr, kind: ElementKind, body: LeafBody) -> Element {
             }),
             children: None,
         },
-        (_, LeafBody::Connection(c)) => Element::Matrix {
+        (_, LeafBody::Connections(c)) => Element::Matrix {
             addr,
             contents: None,
             children: None,
             targets: None,
             sources: None,
-            connections: Some(vec![c]),
+            connections: Some(c),
         },
         (ElementKind::Parameter, LeafBody::Children(c)) => Element::Parameter {
             addr,

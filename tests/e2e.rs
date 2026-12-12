@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use ember_viewer::client::{Client, Request};
 use ember_viewer::demo_provider::Provider;
-use ember_viewer::ember::glow::{ConnectionOperation, Value};
+use ember_viewer::ember::glow::{Connection, ConnectionOperation, Value};
 use ember_viewer::model::{ConnState, ElementKind, Shared};
 
 async fn wait_for(shared: &Arc<Mutex<Shared>>, what: &str, f: impl Fn(&Shared) -> bool) {
@@ -183,6 +183,24 @@ fn e2e(qualified: bool) {
                 .target_list(),
             vec![1, 3, 5, 7]
         );
+
+        // Bulk connect: several targets in one message
+        client.send(Request::MatrixConnectMany {
+            path: vec![1, 3],
+            connections: (4..8)
+                .map(|t| Connection {
+                    target: t,
+                    sources: Some(vec![7 - t]),
+                    operation: Some(ConnectionOperation::Absolute),
+                    disposition: None,
+                })
+                .collect(),
+        });
+        wait_for(&shared, "bulk connect", |s| {
+            let m = &s.tree.get(&[1, 3]).unwrap().matrix;
+            (4..8).all(|t| m.is_connected(t, 7 - t))
+        })
+        .await;
 
         // Function
         let id = shared

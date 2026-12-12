@@ -10,7 +10,20 @@ use crate::model::{ElementKind, path_to_string};
 
 pub fn details(ui: &mut egui::Ui, ctx: &mut Ctx, path: &[u32]) {
     let Some(e) = ctx.tree.get(path).cloned() else {
-        ui.label("Element not loaded.");
+        // e.g. after its subtree was cleared: fetch the parent's directory.
+        let parent = &path[..path.len().saturating_sub(1)];
+        ctx.request_dir(parent);
+        ui.horizontal(|ui| {
+            if ctx.tree.is_loading(parent) {
+                ui.spinner();
+                ui.label(format!("loading {}…", path_to_string(path)));
+            } else {
+                ui.label(format!(
+                    "Element {} is not available.",
+                    path_to_string(path)
+                ));
+            }
+        });
         return;
     };
 
@@ -32,6 +45,16 @@ pub fn details(ui: &mut egui::Ui, ctx: &mut Ctx, path: &[u32]) {
             );
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if e.is_container()
+                && ui
+                    .button("🗑 Clear & reload")
+                    .on_hover_text(
+                        "Drop all cached children below this element and fetch them again",
+                    )
+                    .clicked()
+            {
+                ctx.clear_and_reload(path);
+            }
             if ui
                 .button("⟳ Refresh")
                 .on_hover_text("Send getDirectory")

@@ -2,6 +2,7 @@
 
 mod details;
 mod matrix;
+mod range_store;
 mod widgets;
 
 use std::collections::HashMap;
@@ -32,6 +33,14 @@ impl Ctx<'_> {
         }
     }
 
+    /// Drop all cached data below `path` and fetch it again (empty path = whole tree).
+    /// Expanded nodes below it are re-requested as they reappear.
+    pub fn clear_and_reload(&mut self, path: &[u32]) {
+        self.tree.clear_subtree(path);
+        self.tree.mark_dir_requested(path);
+        self.client.send(Request::GetDirectory(path.to_vec()));
+    }
+
     /// Force a (re-)request of `path`.
     pub fn refresh(&mut self, path: &[u32]) {
         self.tree.mark_dir_requested(path);
@@ -47,6 +56,20 @@ impl Ctx<'_> {
     }
 }
 
+/// User-defined slider range for a numeric parameter (raw value units).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct RangeOverride {
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub step: Option<f64>,
+}
+
+impl RangeOverride {
+    pub fn is_active(&self) -> bool {
+        self.min.is_some() || self.max.is_some() || self.step.is_some()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct UiState {
     pub selected: Option<Path>,
@@ -55,6 +78,8 @@ pub(crate) struct UiState {
     pub matrix: HashMap<Path, MatrixUi>,
     pub invoke_args: HashMap<Path, Vec<String>>,
     pub scroll_to_selected: bool,
+    /// User overrides of slider min/max/step, keyed by parameter path.
+    pub ranges: HashMap<Path, RangeOverride>,
 }
 
 pub struct EmberApp {
@@ -68,6 +93,10 @@ pub struct EmberApp {
     session: u64,
     tree_filter: String,
     pending_open: Option<Path>,
+    /// Saved slider ranges of all providers.
+    range_store: range_store::RangeStore,
+    /// `host:port` of the current session, the key for saved ranges.
+    provider: Option<String>,
 }
 
 impl EmberApp {
@@ -95,6 +124,8 @@ impl EmberApp {
             session: 0,
             tree_filter: String::new(),
             pending_open: None,
+            range_store: range_store::RangeStore::load(),
+            provider: None,
         }
     }
 
@@ -113,7 +144,19 @@ impl eframe::App for EmberApp {
 
         if s.session != self.session {
             self.session = s.session;
-            self.st = UiState::default();
+            // Per-connection state is reset; slider ranges come from the store.
+            if let ConnState::Connecting(t) | ConnState::Connected(t) = &s.state {
+                self.provider = Some(t.clone());
+            }
+            let ranges = self
+                .provider
+                .as_deref()
+                .map(|p| self.range_store.get(p))
+                .unwrap_or_default();
+            self.st = UiState {
+                ranges,
+                ..Default::default()
+            };
         }
 
         let mut connect = None;
@@ -216,6 +259,13 @@ impl eframe::App for EmberApp {
                 ui.horizontal(|ui| {
                     ui.strong("Tree");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("🗑")
+                            .on_hover_text("Clear tree: drop all cached elements and reload")
+                            .clicked()
+                        {
+                            ctx.clear_and_reload(&[]);
+                        }
                         if ui.small_button("⟳").on_hover_text("Refresh root").clicked() {
                             ctx.refresh(&[]);
                         }
@@ -245,12 +295,8 @@ impl eframe::App for EmberApp {
                 });
                 ui.separator();
                 egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-                    let (req, rec) = ctx.tree.dir_state(&[]);
-                    if req && !rec {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("loading…");
-                        });
+                    if ctx.tree.root_children.is_empty() {
+                        dir_status(ui, &mut ctx, &[]);
                     }
                     if self.tree_filter.trim().is_empty() {
                         tree_view(ui, &mut ctx, &[]);
@@ -269,6 +315,22 @@ impl eframe::App for EmberApp {
                 });
             }
         });
+
+        // Persist slider range changes.
+        if let Some(p) = &self.provider
+            && self.range_store.set(p, &self.st.ranges)
+            && let Err(e) = self.range_store.save()
+        {
+            let file = self
+                .range_store
+                .file()
+                .map(|f| f.display().to_string())
+                .unwrap_or_default();
+            s.log(
+                LogLevel::Error,
+                format!("saving slider ranges to {file} failed: {e}"),
+            );
+        }
 
         drop(guard);
         if let Some((host, port)) = connect {
@@ -309,7 +371,8 @@ pub(crate) fn kind_icon(e: &TreeElement) -> (&'static str, Color32) {
     }
 }
 
-fn element_label(ui: &mut egui::Ui, ctx: &mut Ctx, path: &[u32], e: &TreeElement) {
+/// Returns true when the label was double-clicked.
+fn element_label(ui: &mut egui::Ui, ctx: &mut Ctx, path: &[u32], e: &TreeElement) -> bool {
     let (icon, col) = kind_icon(e);
     let mut job = egui::text::LayoutJob::default();
     let style = ui.style().clone();
@@ -354,6 +417,50 @@ fn element_label(ui: &mut egui::Ui, ctx: &mut Ctx, path: &[u32], e: &TreeElement
     if r.clicked() {
         ctx.st.selected = Some(path.to_vec());
     }
+    r.context_menu(|ui| {
+        if ui
+            .button("⟳ Refresh")
+            .on_hover_text("Send getDirectory again")
+            .clicked()
+        {
+            ctx.refresh(path);
+            ui.close();
+        }
+        if e.is_container()
+            && ui
+                .button("🗑 Clear subtree & reload")
+                .on_hover_text("Drop all cached children below this element and fetch them again")
+                .clicked()
+        {
+            ctx.clear_and_reload(path);
+            ui.close();
+        }
+        if ui.button("Copy path").clicked() {
+            ui.ctx().copy_text(path_to_string(path));
+            ui.close();
+        }
+    });
+    r.double_clicked()
+}
+
+/// Status line for an element whose children are not (yet) known.
+fn dir_status(ui: &mut egui::Ui, ctx: &mut Ctx, path: &[u32]) {
+    let (req, rec) = ctx.tree.dir_state(path);
+    if ctx.tree.is_loading(path) {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("loading…").weak());
+        });
+    } else if req && !rec {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("(no response)").weak());
+            if ui.small_button("retry").clicked() {
+                ctx.clear_and_reload(path);
+            }
+        });
+    } else if !path.is_empty() {
+        ui.label(RichText::new("(empty)").weak());
+    }
 }
 
 fn tree_view(ui: &mut egui::Ui, ctx: &mut Ctx, path: &[u32]) {
@@ -366,20 +473,20 @@ fn tree_view(ui: &mut egui::Ui, ctx: &mut Ctx, path: &[u32]) {
             if state.is_open() {
                 ctx.request_dir(&child);
             }
-            state
-                .show_header(ui, |ui| element_label(ui, ctx, &child, &e))
-                .body(|ui| {
-                    let (req, rec) = ctx.tree.dir_state(&child);
-                    if req && !rec {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(RichText::new("loading…").weak());
-                        });
-                    } else if ctx.tree.children_of(&child).is_empty() {
-                        ui.label(RichText::new("(empty)").weak());
-                    }
-                    tree_view(ui, ctx, &child);
-                });
+            let mut double_clicked = false;
+            let mut header = state.show_header(ui, |ui| {
+                double_clicked = element_label(ui, ctx, &child, &e);
+            });
+            // Double-click on the label opens/closes the node, like the arrow.
+            if double_clicked {
+                header.toggle();
+            }
+            header.body(|ui| {
+                if ctx.tree.children_of(&child).is_empty() {
+                    dir_status(ui, ctx, &child);
+                }
+                tree_view(ui, ctx, &child);
+            });
         } else {
             ui.horizontal(|ui| {
                 ui.add_space(ui.spacing().indent);
