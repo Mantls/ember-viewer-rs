@@ -1,6 +1,7 @@
 # ember-viewer
 
 An Ember+ consumer/viewer written in Rust with **tokio** (networking) and **egui/eframe** (UI).
+99.99% LLM-written!
 
 - Browse the provider tree lazily (getDirectory when a node is expanded), with filter and go-to-path
 - Read and write parameters: integer/real (slider when min/max are known), boolean, enum
